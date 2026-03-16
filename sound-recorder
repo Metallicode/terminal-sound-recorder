@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+import argparse
+import sys
+import time
+import subprocess
+import os
+import threading
+import queue
+import numpy as np
+import soundfile as sf
+
+def get_pulse_devices():
+    """Bulletproof way to get default devices, falling back to 'pactl info' if needed."""
+    try:
+        # 1. Try the modern shortcut first (PulseAudio 15.0+)
+        sink = subprocess.check_output(["pactl", "get-default-sink"], text=True, stderr=subprocess.DEVNULL).strip()
+        source = subprocess.check_output(["pactl", "get-default-source"], text=True, stderr=subprocess.DEVNULL).strip()
+        return source, f"{sink}.monitor"
+    except subprocess.CalledProcessError:
+        # 2. Fallback: Parse the wall of text from 'pactl info'
+        try:
+            info_output = subprocess.check_output(["pactl", "info"], text=True)
+            sink, source = None, None
+            for line in info_output.splitlines():
+                if line.startswith("Default Sink:"):
+                    sink = line.split(":", 1)[1].strip()
+                elif line.startswith("Default Source:"):
+                    source = line.split(":", 1)[1].strip()
+            
+            if sink and source:
+                return source, f"{sink}.monitor"
+            else:
+                print("❌ Error: Could not find 'Default Sink/Source' in 'pactl info' output.")
+                sys.exit(1)
+        except Exception as e:
+            print(f"❌ Error: Cannot communicate with the audio daemon at all. Is PulseAudio/PipeWire running? ({e})")
+            sys.exit(1)
+
+def stream_reader(proc, audio_queue, chunk_bytes):
+    """Continuously reads raw binary audio from a parec process into a queue."""
+    try:
+        while True:
+            raw_data = proc.stdout.read(chunk_bytes)
+            if not raw_data:
+                break
+            # Convert raw bytes to a numpy array of floats
+            audio_data = np.frombuffer(raw_data, dtype=np.float32).reshape(-1, 2)
+            audio_queue.put(audio_data)
+    except Exception:
+        pass
+
+def start_parec_stream(device_name):
+    """Starts a parec process for the given device."""
+    cmd = [
+        "parec", 
+        "-d", device_name, 
+        "--format=float32le", 
+        "--rate=44100", 
+        "--channels=2"
+    ]
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+def main():
+    parser = argparse.ArgumentParser(description="Linux Terminal Sound Recorder")
+    
+    parser.add_argument('--mic', action='store_true', help="Record from default microphone")
+    parser.add_argument('--system', action='store_true', help="Record system audio (loopback)")
+    parser.add_argument('--duration', type=int, help="Stop recording after N seconds")
+    parser.add_argument('--mp3', action='store_true', help="Save as MP3 instead of WAV")
+    parser.add_argument('filename', nargs='?', default='recording', help="Output filename (without extension)")
+    
+    args = parser.parse_args()
+    
+    if not args.mic and not args.system:
+        print("❌ Error: You must specify an input source. Use --mic, --system, or both.")
+        sys.exit(1)
+        
+    samplerate = 44100
+    channels = 2 
+    wav_filename = f"{args.filename}.wav"
+    mp3_filename = f"{args.filename}.mp3"
+    
+    mic_device, sys_device = get_pulse_devices()
+    
+    mic_proc, sys_proc = None, None
+    mic_queue, sys_queue = queue.Queue(), queue.Queue()
+    threads = []
+    
+    chunk_bytes = 8192 
+    
+    sources = []
+    if args.mic:
+        mic_proc = start_parec_stream(mic_device)
+        t = threading.Thread(target=stream_reader, args=(mic_proc, mic_queue, chunk_bytes), daemon=True)
+        t.start()
+        threads.append(t)
+        sources.append("Microphone")
+        
+    if args.system:
+        sys_proc = start_parec_stream(sys_device)
+        t = threading.Thread(target=stream_reader, args=(sys_proc, sys_queue, chunk_bytes), daemon=True)
+        t.start()
+        threads.append(t)
+        sources.append("System Audio")
+
+    print(f"🎙️  Recording {' + '.join(sources)} to {wav_filename}...")
+    if args.duration:
+        print(f"⏱️  Duration set to {args.duration} seconds.")
+    print("Press Ctrl+C to stop.")
+    
+    start_time = time.time()
+
+    try:
+        with sf.SoundFile(wav_filename, mode='x', samplerate=samplerate, channels=channels) as file:
+            while True:
+                mixed_data = np.zeros((1024, channels), dtype=np.float32)
+                
+                if args.mic and args.system:
+                    mic_data = mic_queue.get()
+                    sys_data = sys_queue.get()
+                    min_len = min(len(mic_data), len(sys_data))
+                    mixed_data = (mic_data[:min_len] + sys_data[:min_len]) / 2.0
+                elif args.mic:
+                    mixed_data = mic_queue.get()
+                elif args.system:
+                    mixed_data = sys_queue.get()
+                    
+                if len(mixed_data) > 0:
+                    file.write(mixed_data)
+                    volume_norm = np.linalg.norm(mixed_data) * 10
+                    
+                    elapsed = int(time.time() - start_time)
+                    mins, secs = divmod(elapsed, 60)
+                    timer_str = f"{mins:02d}:{secs:02d}"
+                    
+                    bar_length = min(int(volume_norm), 30)
+                    volume_bar = '█' * bar_length + '-' * (30 - bar_length)
+                    
+                    sys.stdout.write(f"\r⏱️ [{timer_str}] Level: [{volume_bar}]")
+                    sys.stdout.flush()
+
+                if args.duration and int(time.time() - start_time) >= args.duration:
+                    print(f"\n\n🛑 Reached duration limit of {args.duration} seconds.")
+                    break
+
+    except KeyboardInterrupt:
+        print("\n\n✅ Recording stopped by user.")
+        
+    finally:
+        if mic_proc: mic_proc.terminate()
+        if sys_proc: sys_proc.terminate()
+
+    if args.mp3:
+        print(f"🔄 Converting to MP3...")
+        try:
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", wav_filename, "-q:a", "2", mp3_filename],
+                stdout=subprocess.DEVNULL, 
+                stderr=subprocess.DEVNULL,
+                check=True
+            )
+            os.remove(wav_filename)
+            print(f"💾 Saved successfully as {mp3_filename}")
+        except Exception as e:
+            print(f"❌ Failed to convert to MP3. Error: {e}")
+            print(f"💾 Original WAV saved as {wav_filename}")
+    else:
+        print(f"💾 Saved successfully as {wav_filename}")
+
+if __name__ == "__main__":
+    main()
